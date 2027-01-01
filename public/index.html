@@ -198,7 +198,7 @@ const SETTLE_MS = 900;      // wait for a second tap, so a swap is one move
 const EMPTY_MS = 30000;     // how long "no rooms ticked" waits for a choice
 
 let state = null;
-let anchor = null;          // a room in the stream being controlled
+let anchor = null;          // key of the music being controlled; it stays the same when the music moves
 let want = null;            // ticked rooms not yet confirmed by Roon
 let edit = null;            // the group being made or changed: { id, rooms, off }
 let groupsLook = "";
@@ -213,7 +213,7 @@ const same = (a, b) => a.length === b.length && a.every(x => b.includes(x));
 
 function stream() {
   const list = state ? [...state.streams].sort((a, b) => rank[a.state] - rank[b.state]) : [];
-  return list.find(s => s.rooms.includes(anchor)) || list[0] || null;
+  return list.find(s => s.key === anchor) || list[0] || null;
 }
 
 function row(box, key) {
@@ -236,11 +236,11 @@ function row(box, key) {
 }
 
 /** One piece of music: what it is, its buttons and, when open, the panel that chooses its rooms. */
-function card(n) {
-  let el = [...$("streams").children].find(e => e.dataset.key === String(n));
+function card(key) {
+  let el = [...$("streams").children].find(e => e.dataset.key === key);
   if (!el) {
     el = document.createElement("div");
-    el.dataset.key = n;
+    el.dataset.key = key;
     const head = document.createElement("div"), open = document.createElement("button");
     head.className = "head";
     open.type = "button";
@@ -249,9 +249,9 @@ function card(n) {
     art.className = "art";
     open.append(art, document.createElement("b"), document.createElement("small"), document.createElement("small"));
     open.addEventListener("click", () => {
-      const s = stream(), chosen = s && el.dataset.lead === s.rooms[0];
-      if (!chosen) return pick(el.dataset.lead);
-      anchor = s.rooms[0];
+      const s = stream(), chosen = s && key === s.key;
+      if (!chosen) return pick(key);
+      anchor = key;
       closed = !closed;
       if (want && !want.length) want = null; // shut while choosing where to go: nothing was chosen
       draw();
@@ -283,7 +283,7 @@ function controlBox(el) {
     svg.setAttribute("aria-hidden", "true");
     svg.append(document.createElementNS("http://www.w3.org/2000/svg", "path"));
     b.append(svg);
-    b.addEventListener("click", () => press(el.dataset.lead, b.dataset.what));
+    b.addEventListener("click", () => press(el.dataset.key, b.dataset.what));
     box.append(b);
   }
   return box;
@@ -299,32 +299,23 @@ function drawControls(box, x) {
   });
 }
 
-// A card keeps its place while the page is open, so pausing one piece of music
-// can't slide another under your finger.
-const spot = new Map();     // room -> place in the list
-let spots = 0;
+// A card keeps its place and its colour while the page is open, wherever its music goes.
+// New music gets the next place and the first colour not in use.
+const places = new Map(), colors = new Map(), COLORS = 5; // both by the music's key
+let onPage = new Set();
 function steady(list) {
-  const used = new Set();
-  return list.map(x => {
-    let n = Math.min(...x.rooms.filter(id => spot.has(id)).map(id => spot.get(id)));
-    if (n === Infinity || used.has(n)) n = spots++;
-    used.add(n);
-    for (const id of x.rooms) spot.set(id, n);
-    return { x, n };
-  }).sort((a, b) => a.n - b.n);
-}
-
-// A card keeps its colour while the page is open. New ones get the first colour not in use.
-const COLORS = 5, colors = new Map(); // place in the list -> colour
-function paint(list) {
+  for (const x of list) if (!places.has(x.key)) places.set(x.key, places.size);
+  list = [...list].sort((a, b) => places.get(a.key) - places.get(b.key));
   const taken = new Set();
-  for (const { n } of list) if (colors.has(n)) { if (taken.has(colors.get(n))) colors.delete(n); else taken.add(colors.get(n)); }
-  for (const { n } of list) if (!colors.has(n)) {
-    let c = 0;
-    while (c < COLORS && taken.has(c)) c++;
-    colors.set(n, c % COLORS);
+  // Cards already on the page come first, so one that returns can't take their colour.
+  for (const x of [...list].sort((a, b) => onPage.has(b.key) - onPage.has(a.key))) {
+    let c = colors.get(x.key);
+    if (c === undefined || taken.has(c)) for (c = 0; c < COLORS - 1 && taken.has(c);) c++;
+    colors.set(x.key, c);
     taken.add(c);
   }
+  onPage = new Set(list.map(x => x.key));
+  return list;
 }
 
 function volumeBox(id) {
@@ -429,9 +420,9 @@ async function nudge(id, dir) { // one step at a time per room, so steps never p
 
 const pressing = new Set();
 async function press(key, what) { // works on that card's music, and leaves the open card open
-  const s = stream(), x = state.streams.find(y => y.rooms[0] === key);
+  const s = stream(), x = state.streams.find(y => y.key === key);
   if (!x || pressing.has(key) || moving || (x === s && want)) return; // wait for the rooms first
-  if (!s.rooms.includes(anchor)) anchor = s.rooms[0];
+  anchor = s.key;
   pressing.add(key);
   error = "";
   draw();
@@ -511,7 +502,7 @@ function draw() {
   const ready = online && state.connection === "connected";
   const s = ready ? stream() : null;
   // Stay with the music first shown, so new music elsewhere can't take its place.
-  if (s && !anchor && s.state !== "paused") anchor = s.rooms[0];
+  if (s && !anchor && s.state !== "paused") anchor = s.key;
   const names = new Map(state.rooms.map(r => [r.id, r.name]));
   const ticked = want || (s ? s.rooms : []);
   const shut = lockedRooms(), fixed = !!s && s.rooms.every(id => shut.has(id)); // fixed: this music can't be moved
@@ -527,15 +518,13 @@ function draw() {
   say(error || (want && !want.length ? "Now tick the room to move the music to." : moving ? "" : notice), true);
 
   const list = ready ? steady(state.streams) : [];
-  paint(list);
   $("streams").hidden = false;
   $("title").hidden = $("status").hidden = !!s;
   // Move the panel out first if its card is about to go.
-  if (!list.some(p => $("panel").parentNode.dataset.key === String(p.n))) putPanel($("streams").parentNode);
-  place($("streams"), list.map(({ x, n }) => {
-    const c = card(n), open = x === s && !closed;
-    c.el.dataset.lead = x.rooms[0];
-    c.el.dataset.color = colors.get(n);
+  if (!list.some(x => $("panel").parentNode.dataset.key === x.key)) putPanel($("streams").parentNode);
+  place($("streams"), list.map(x => {
+    const c = card(x.key), open = x === s && !closed;
+    c.el.dataset.color = colors.get(x.key);
     c.el.className = open ? "card open" : "card";
     c.open.disabled = moving;
     c.open.setAttribute("aria-expanded", open);
@@ -646,7 +635,7 @@ function drawGroups(s, ticked, changing) {
 function useGroup(ids, missing, kept) {
   const s = stream();
   if (!s || locking) return draw();
-  anchor = anchor && s.rooms.includes(anchor) ? anchor : s.rooms[0];
+  anchor = s.key;
   clearTimeout(timer);
   want = ids;
   error = "";
@@ -751,7 +740,7 @@ function toggle(id, on) {
   }
   const s = stream();
   if (!s) return draw();
-  anchor = anchor && s.rooms.includes(anchor) ? anchor : s.rooms[0];
+  anchor = s.key;
   const shut = lockedRooms(), base = (want || s.rooms).filter(x => !shut.has(x)); // a locked room is never sent anything
   want = on ? add(base, id) : base.filter(x => x !== id);
   error = "";
@@ -768,14 +757,12 @@ function schedule() {
 async function send() {
   const s = stream();
   if (!s || !want || same(want, s.rooms)) { want = null; return draw(); }
-  const sent = want, here = Math.min(...s.rooms.map(id => spot.get(id)));
-  for (const id of sent) spot.set(id, here); // the card stays put while its music changes rooms
+  const sent = want;
   moving = true;
   later = null;
   draw();
   try {
-    const body = await post("/api/rooms", { seen: s.rooms, want: sent });
-    anchor = body.lead;
+    await post("/api/rooms", { seen: s.rooms, want: sent });
     if (want === sent) want = null; // otherwise more taps came in meanwhile
   } catch (e) {
     want = null;

@@ -76,7 +76,14 @@ class Rooms {
     // the group's music.
     // at: when it was last heard playing. leftover: when music moved away from it.
     this.own = memory;
-    this.left = {}; // rooms that just left a group: { before, titles, until }
+    this.left = {}; // rooms the music just left: { titles, with, until }
+    // Which piece of music each room belongs to: { key, lead }. The key stays with the
+    // music wherever it goes, so the page can keep its card, colour and place.
+    this.keys = {};
+    this.heard = {}; // key -> { title, at }: what was last heard playing under it
+    this.nextKey = Date.now();
+    this.sure = null;   // { from, zones }: the last zones Roon gave when asked
+    this.frozen = null; // what the page sees while a move is under way
     this.getTransport = getTransport;
     this.stepTimeout = stepTimeout;
     this.poll = poll;
@@ -114,7 +121,7 @@ class Rooms {
       const zone = this.zoneOf(id), ids = zone.outputs.map(o => o.output_id), locked = this.locked();
       const rest = ids.filter(x => !locked.has(x));
       if (!on || !rest.length) return;
-      try { await this._apply(zone, ids, rest); } catch (e) {
+      try { await this._hidden(() => this._apply(zone, ids, rest)); } catch (e) {
         this.log(`FAILED: ${e.message} State: ${this.describe()}`);
         throw new RoomsError(`${room.name} is locked, but taking it out of its group went wrong. ${e.message}`);
       }
@@ -142,7 +149,61 @@ class Rooms {
     const body = await this._call("get_zones");
     if (t !== this.getTransport()) return;
     t._zones = Object.fromEntries(body.zones.map(z => [z.zone_id, z]));
+    this.sure = { from: t, zones: body.zones };
     this._remember(true);
+    this._tag();
+  }
+
+  /** Refresh soon and show the result. Calls that come while one is running share the next. */
+  _reread() {
+    if (this.rereading) { this.again = true; return; }
+    this.rereading = true;
+    this.refresh().then(() => this.onfresh(), () => {}).then(() => {
+      this.rereading = false;
+      if (this.again) { this.again = false; this._reread(); }
+    });
+  }
+
+  /** Work out which music is which after the zones were re-read. */
+  _tag() {
+    const zones = this.zones().filter(z => z.outputs.length && title(z)).sort((a, b) => active(b) - active(a));
+    const lead = z => z.outputs[0].output_id, key = new Map(), taken = new Set();
+    const give = (z, k) => { key.set(z, k); taken.add(k); };
+    // Moved in Roon itself: what just played here now plays there, and here only a copy is left.
+    if (!this.frozen) for (const z of zones) {
+      const mine = this.keys[lead(z)];
+      if (!active(z) || (mine && (this.heard[mine.key] || {}).title === title(z))) continue;
+      const from = zones.find(x => {
+        const k = this.keys[lead(x)], h = k && k.lead && this.heard[k.key];
+        return h && !active(x) && title(x) === title(z) && h.title === title(z) && Date.now() - h.at < 5000;
+      });
+      if (!from || taken.has(this.keys[lead(from)].key)) continue;
+      give(z, this.keys[lead(from)].key);
+      for (const o of from.outputs) delete this.keys[o.output_id];
+      this.own[lead(from)] = { title: title(from), at: 0, leftover: Date.now() };
+    }
+    // The room that led the music keeps it. Without that room, those who followed it do.
+    for (const z of zones) { const k = this.keys[lead(z)]; if (!key.has(z) && k && k.lead && !taken.has(k.key)) give(z, k.key); }
+    for (const z of zones) {
+      if (key.has(z)) continue;
+      const known = z.outputs.map(o => this.keys[o.output_id]).filter(Boolean), free = known.find(k => !taken.has(k.key));
+      if (free) { give(z, free.key); continue; }
+      const old = known.length && zones.find(x => key.get(x) === known[0].key);
+      if (old && !active(z) && title(old) === title(z)) this.own[lead(z)] = { title: title(z), at: 0, leftover: Date.now() };
+      give(z, (this.nextKey++).toString(36));
+    }
+    for (const [z, k] of key) {
+      z.outputs.forEach((o, i) => { this.keys[o.output_id] = { key: k, lead: i === 0 }; });
+      if (active(z)) this.heard[k] = { title: title(z), at: Date.now() };
+    }
+    const used = new Set(Object.values(this.keys).map(k => k.key));
+    for (const k of Object.keys(this.heard)) if (!used.has(k)) delete this.heard[k];
+  }
+
+  /** Show the page what it saw before until the work is done, not the half-finished states in between. */
+  async _hidden(work) {
+    this.frozen = this.snapshot();
+    try { return await work(); } finally { this.frozen = null; this._reread(); }
   }
 
   /** sure: the zones come from get_zones, so paused and empty rooms can be believed too. */
@@ -154,7 +215,7 @@ class Rooms {
         // Late updates can still call the sending room playing just after a move.
         const leftover = old && old.leftover && old.title === now && Date.now() - old.leftover < 5000 ? old.leftover : 0;
         this.own[id] = { title: now, at: leftover ? old.at : Date.now(), leftover };
-      } else if (sure && now && left && Date.now() < left.until && now !== left.before && left.titles.includes(now)) {
+      } else if (sure && now && left && Date.now() < left.until && (left.titles.includes(now) || now === title(this.zoneOf(left.with)))) {
         // It came away with a copy of the group's music, which isn't its own.
         this.own[id] = { title: now, at: 0, leftover: Date.now() };
         delete this.left[id];
@@ -195,7 +256,7 @@ class Rooms {
   /** Call with each update Roon pushes, to catch the ones that are wrong. */
   updated(msg = {}) {
     this._remember(false);
-    if (Object.keys(msg).some(k => k !== "zones_seek_changed")) this._watch();
+    if (Object.keys(msg).some(k => k !== "zones_seek_changed")) { this._watch(); this._reread(); }
     const catchUp = ms => setTimeout(() => this.refresh().then(() => this.onfresh(), () => {}), ms).unref();
     if (msg.zones_added) { catchUp(500); catchUp(2000); }
     // A zone whose position advances is playing, whatever its state says.
@@ -220,7 +281,11 @@ class Rooms {
 
   /** What the page needs to draw itself. */
   snapshot() {
-    const zones = this.zones(), locked = this.locked();
+    if (this.frozen) return this.frozen;
+    // Only what Roon said when asked. Its pushed updates are briefly wrong after every regroup.
+    const t = this.getTransport(), zones = t && this.sure && this.sure.from === t ? this.sure.zones : this.zones();
+    if (zones !== (this.sure || {}).zones) this._tag(); // just connected: nothing was asked yet
+    const locked = this.locks.among(zones.flatMap(z => z.outputs.map(o => ({ id: o.output_id, name: o.display_name }))));
     const rooms = zones.flatMap(z => z.outputs.map(o => ({
       id: o.output_id,
       name: o.display_name,
@@ -237,6 +302,7 @@ class Rooms {
     if (list.some(z => !this._isLeftover(z))) list = list.filter(z => !this._isLeftover(z));
     const streams = list
       .map(z => ({
+        key: (this.keys[z.outputs[0].output_id] || {}).key || z.zone_id,
         rooms: z.outputs.map(o => o.output_id),
         state: z.state === "stopped" ? "paused" : z.state, // stopped, but can be resumed
         can: Object.fromEntries(CONTROLS.map(c => [c, !!z[`is_${c}_allowed`] && (c === "pause" || !z.outputs.some(o => locked.has(o.output_id)))])),
@@ -285,7 +351,7 @@ class Rooms {
         if (!this.getTransport()) throw new RoomsError("Not connected to Roon.", 503);
         await this.refresh();
         this.log(`MOVE ${this.names(seen)} -> ${this.names(want)}. Before: ${this.describe()}`);
-        const result = await this._move(seen, want);
+        const result = await this._hidden(() => this._move(seen, want));
         this.log(`DONE. After: ${this.describe()}`);
         return result;
       } catch (e) {
@@ -346,7 +412,8 @@ class Rooms {
     if (step.do === "ungroup") {
       // Roon can take a moment to say what a room came away with, so keep watching.
       const titles = [was.title, title(this.zoneOf(step.from))];
-      for (const id of step.ids) this.left[id] = { before: (this.own[id] || {}).leftover ? undefined : (this.own[id] || {}).title, titles, until: Date.now() + 10000 };
+      for (const id of step.ids) this.left[id] = { titles, with: step.from, until: Date.now() + 10000 };
+      for (const id of step.ids) delete this.keys[id]; // the music stays with the others
       await this._call("ungroup_outputs", step.ids);
       await this._until(() => {
         const z = this.zoneOf(step.from);
@@ -372,10 +439,12 @@ class Rooms {
         if (!was.playing) return title(to) === was.title;
         return !active(from) && (active(to) || title(to) === was.title);
       }, "Roon didn't move the music.");
+      if (this.keys[step.from]) this.keys[step.to] = { key: this.keys[step.from].key, lead: true };
+      delete this.keys[step.from];
       const from = this.zoneOf(step.from), to = this.zoneOf(step.to), then = (this.own[step.from] || {}).at || 0;
       this.own[step.to] = { title: title(to) || was.title, at: was.playing ? Date.now() : then, leftover: 0 };
       // The sending room keeps a copy too, which Roon may only show a moment later.
-      this.left[step.from] = { titles: [was.title], until: Date.now() + 10000 };
+      this.left[step.from] = { titles: [was.title], with: step.to, until: Date.now() + 10000 };
       if (title(from)) this.own[step.from] = { title: title(from), at: then, leftover: Date.now() };
     }
   }
