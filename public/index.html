@@ -40,6 +40,9 @@
   p { margin: .2rem 0 0; }
   .dim, #note { color: var(--dim); }
   #note { margin: .6rem 0; }
+  /* Messages float over the page, so nothing moves when one comes or goes. */
+  #note.float { position: fixed; z-index: 1; left: 50%; bottom: 1.25rem; transform: translateX(-50%); width: max-content; max-width: min(28rem, calc(100vw - 4.5rem)); margin: 0; padding: .7rem 1.1rem;
+    border-radius: .8rem; background: light-dark(#fff, #33343e); color: light-dark(#1b1c22, #ededf2); border: 1px solid var(--line); box-shadow: 0 .3rem 1.2rem #0005; }
   #note.bad { color: light-dark(#b3261e, #ff8a80); }
   /* Each card has its own colour, and everything active inside it takes that colour.
      One muted family, told apart by lightness as well as hue. No strong red, which means an error here. */
@@ -77,6 +80,10 @@
   .lock.sure { padding: 0 .7rem; min-height: 2.25rem; background: var(--accent); color: light-dark(#fff, #121317); font-size: .9rem; }
   label span { flex: 1; }
   label small { color: var(--dim); display: block; }
+  /* A room, group or padlock that is being changed. */
+  .row.busy label, .go.busy, .lock.busy { animation: pulse .8s ease-in-out infinite alternate; }
+  @keyframes pulse { to { opacity: .4; } }
+  @media (prefers-reduced-motion: reduce) { .row.busy label, .go.busy, .lock.busy { animation: none; opacity: .6; } }
   .off label { opacity: .55; cursor: default; }
   input { width: 1.5rem; height: 1.5rem; flex: none; margin: 0; accent-color: var(--accent); }
   button { font: inherit; color: inherit; background: none; border: 1px solid var(--line); border-radius: .6rem; min-height: 2.75rem; padding: .4rem 1rem; cursor: pointer; }
@@ -119,6 +126,7 @@
     & .pick b { font-size: 1.05rem; line-height: 1.2; align-self: end; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
     & .pick small { font-size: .82rem; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     & .pick small:last-child { color: var(--accent); white-space: normal; }
+    & .card.open .pick small:last-child { min-height: 2.7em; } /* two lines, so a longer list of rooms doesn't push the page down */
 
     & .ctl { align-items: center; gap: .1rem; }
     & .ctl button { width: 2.4rem; min-height: 2.75rem; color: var(--text); }
@@ -281,10 +289,10 @@ function controlBox(el) {
   return box;
 }
 
-function drawControls(box, x, stuck) {
+function drawControls(box, x) {
   ["previous", x.state === "paused" ? "play" : "pause", "next"].forEach((what, i) => {
     const b = box.children[i];
-    b.disabled = stuck || !x.can[what];
+    b.disabled = !x.can[what];
     b.dataset.what = what;
     b.setAttribute("aria-label", LABELS[what] + ": " + x.title);
     b.querySelector("path").setAttribute("d", ICONS[what]);
@@ -375,21 +383,20 @@ function drawLock(b, room, show) {
   b.hidden = !show;
   if (!show) return;
   const sure = asking && asking.id === room.id, look = sure ? "sure" : room.locked ? "on" : "off";
-  b.disabled = moving || locking;
+  b.className = "lock" + (sure ? " sure" : "") + (locking === room.id ? " busy" : "");
   b.setAttribute("aria-pressed", room.locked);
   b.setAttribute("aria-label", (sure ? "Really " : "") + (room.locked ? "unlock " : "lock ") + room.name);
   if (b.dataset.look === look) return; // leave it alone, so an update can't swallow a tap
   b.dataset.look = look;
-  b.className = sure ? "lock sure" : "lock";
   if (sure) b.textContent = room.locked ? "Unlock?" : "Lock?";
   else b.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="11" width="13" height="9" rx="2"/><path d="${LOCK[look]}"/></svg>`;
 }
 
 // Locking is one tap. Unlocking, or locking a room that would fall silent, takes a second one.
-let asking = null, locking = false;
+let asking = null, locking = null; // locking: the room being locked or unlocked
 async function turnLock(id) {
   const room = state.rooms.find(r => r.id === id), with_ = state.streams.find(x => x.rooms.includes(id));
-  if (!room || locking) return;
+  if (!room || locking || moving) return;
   if (room.locked || (with_ && with_.rooms.length > 1)) {
     if (!asking || asking.id !== id) {
       const mine = asking = { id, at: Date.now() };
@@ -402,11 +409,11 @@ async function turnLock(id) {
   clearTimeout(timer);
   want = null;
   notice = error = "";
-  locking = true;
+  locking = id;
   draw();
   try { await post("/api/lock", { id, locked: !room.locked }); }
   catch (e) { error = e instanceof TypeError ? "Couldn't reach the Zones app." : e.message; }
-  locking = false;
+  locking = null;
   draw();
 }
 
@@ -423,7 +430,7 @@ async function nudge(id, dir) { // one step at a time per room, so steps never p
 const pressing = new Set();
 async function press(key, what) { // works on that card's music, and leaves the open card open
   const s = stream(), x = state.streams.find(y => y.rooms[0] === key);
-  if (!x || pressing.has(key)) return;
+  if (!x || pressing.has(key) || moving || (x === s && want)) return; // wait for the rooms first
   if (!s.rooms.includes(anchor)) anchor = s.rooms[0];
   pressing.add(key);
   error = "";
@@ -477,6 +484,19 @@ function place(box, rows) { // keep existing rows in place, so taps and focus su
   if (now.length !== rows.length || rows.some((el, i) => el !== now[i])) box.append(...rows);
 }
 
+/** Show a message: floating for a few seconds, or in the form being filled in. */
+let quiet = 0;
+function say(text, float) {
+  const note = $("note");
+  note.classList.toggle("float", float);
+  note.classList.toggle("bad", !!error);
+  if (float) $("streams").after(note); else $("tabs").after(note);
+  if (note.textContent === text) return;
+  note.textContent = text;
+  clearTimeout(quiet);
+  if (float && text) quiet = setTimeout(() => { if (edit) return; error = notice = ""; draw(); }, 7000);
+}
+
 function draw() {
   if (!state) return;
   $("edit").hidden = $("editButtons").hidden = !edit;
@@ -495,15 +515,16 @@ function draw() {
   const names = new Map(state.rooms.map(r => [r.id, r.name]));
   const ticked = want || (s ? s.rooms : []);
   const shut = lockedRooms(), fixed = !!s && s.rooms.every(id => shut.has(id)); // fixed: this music can't be moved
+  const changing = !!s && !!want && want.length > 0;
+  const busy = id => changing && want.includes(id) !== s.rooms.includes(id); // on its way in or out
 
   $("title").textContent = !online ? "Reconnecting…" : !ready ? "Looking for Roon…" : "Nothing is playing";
   $("status").textContent = !online ? "This page lost its connection to the Zones app."
     : !ready ? "If this is the first time, open Roon, go to Settings, then Extensions, and enable Zones."
     : "Start some music in Roon, then choose its rooms here.";
 
-  $("note").className = error ? "bad" : "";
   if (absent.some(n => state.rooms.some(r => r.name === n))) { notice = ""; absent = []; } // back again
-  $("note").textContent = error || (moving ? "Changing rooms…" : want && !want.length ? "Now tick the room to move the music to." : notice);
+  say(error || (want && !want.length ? "Now tick the room to move the music to." : moving ? "" : notice), true);
 
   const list = ready ? steady(state.streams) : [];
   paint(list);
@@ -523,32 +544,33 @@ function draw() {
     c.name.textContent = x.title;
     c.by.textContent = [x.artist, x.album].filter(Boolean).join(" · ");
     c.where.textContent = { playing: "In ", loading: "Loading in ", paused: "Paused in " }[x.state] + x.rooms.map(id => names.get(id) + (shut.has(id) ? " (locked)" : "")).join(" + ");
-    drawControls(c.ctl, x, moving || pressing.has(x.rooms[0]) || (x === s && !!want));
+    drawControls(c.ctl, x);
     if (x === s) putPanel(c.el);
     return c.el;
   }));
   $("panel").hidden = !!s && closed;
-  // With every card shut, messages still need somewhere to show.
-  if ($("panel").hidden) $("streams").after($("note")); else $("tabs").after($("note"));
 
   place($("rooms"), sections(ready ? state.rooms : []).map((part, i) => cluster(part, i, part.rooms.map(room => {
     const r = row($("rooms"), room.id);
     const on = ticked.includes(room.id);
     const other = state.streams.find(x => x !== s && x.rooms.includes(room.id));
     r.input.checked = on;
-    r.input.disabled = !s || fixed || locking || (room.locked && !on);
-    r.el.className = r.input.disabled ? "row off" : "row";
+    const off = !s || fixed || (room.locked && !on);
+    r.input.disabled = off || !!locking;
+    r.el.className = off ? "row off" : busy(room.id) ? "row busy" : "row";
     drawVolume(r.vol, room, !!s && on && s.rooms.includes(room.id) && !room.locked);
     drawLock(r.lock, room, true);
     r.name.data = room.name;
     r.sub.textContent = [room.locked && "Locked", other && !on && (other.state === "paused" ? "Paused: " : "Playing: ") + other.title].filter(Boolean).join(" · ");
     return r.el;
   }))));
-  drawGroups(s, ticked);
+  $("rooms").setAttribute("aria-busy", changing);
+  drawGroups(s, ticked, changing);
 
   // Offer to save what Roon has really joined, not ticks still on their way.
+  if (s && want) return; // until then, leave it as it is
   const match = s && state.groups.find(g => same(g.rooms.map(r => r.id), s.rooms));
-  const joined = !!s && s.rooms.length > 1 && !want;
+  const joined = !!s && s.rooms.length > 1;
   $("saveCurrent").hidden = !joined || !!match;
   if (joined) $("saveCurrent").textContent = "Save current group: " + s.rooms.map(id => names.get(id)).join(" + ");
   $("savedAs").textContent = joined && match && tab === "rooms" ? "Saved as " + match.name : "";
@@ -559,11 +581,9 @@ function draw() {
 function drawEdit() {
   $("title").textContent = edit.id ? "Change group" : edit.current ? "Save current group" : "New group";
   $("status").textContent = "Tick the rooms that belong together. This doesn't change what's playing.";
-  $("note").className = error ? "bad" : "";
-  $("note").textContent = error;
+  say(error, false);
   putPanel($("streams").parentNode);
   $("panel").hidden = false;
-  $("tabs").after($("note"));
   $("streams").hidden = true;
   $("title").hidden = $("status").hidden = false;
   $("remove").hidden = !edit.id;
@@ -590,12 +610,12 @@ function drawEdit() {
   }))));
 }
 
-function drawGroups(s, ticked) {
+function drawGroups(s, ticked, changing) {
   const here = new Set(state.rooms.map(r => r.id)), shut = lockedRooms(), fixed = !!s && s.rooms.every(id => shut.has(id));
   // A room playing something else would be taken over, so say so.
   const busy = Object.fromEntries(state.streams.filter(x => x !== s && x.state !== "paused").flatMap(x => x.rooms.map(id => [id, x.title])));
   // Redraw only when something changed, so an update can't swallow a tap.
-  const look = JSON.stringify([state.groups, [...here], [...shut], locking, !!s, fixed, ticked, busy]);
+  const look = JSON.stringify([state.groups, [...here], [...shut], !!s, fixed, ticked, changing, busy]);
   if (look === groupsLook) return;
   groupsLook = look;
   $("empty").hidden = state.groups.length > 0;
@@ -606,8 +626,9 @@ function drawGroups(s, ticked) {
     box.className = "group";
     go.type = change.type = "button";
     go.className = "go";
-    go.disabled = !s || !ids.length || fixed || locking;
+    go.disabled = !s || !ids.length || fixed;
     go.setAttribute("aria-pressed", !!s && same(ids, ticked));
+    go.classList.toggle("busy", changing && same(ids, ticked));
     sub.textContent = g.rooms.map(r => r.name + (!here.has(r.id) ? " (not available)" : shut.has(r.id) ? " (locked)" : busy[r.id] ? ` (playing ${busy[r.id]})` : "")).join(", ");
     go.append(g.name, sub);
     const missing = g.rooms.filter(r => !here.has(r.id)).map(r => r.name);
@@ -624,7 +645,7 @@ function drawGroups(s, ticked) {
 
 function useGroup(ids, missing, kept) {
   const s = stream();
-  if (!s) return draw();
+  if (!s || locking) return draw();
   anchor = anchor && s.rooms.includes(anchor) ? anchor : s.rooms[0];
   clearTimeout(timer);
   want = ids;
