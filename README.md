@@ -6,13 +6,7 @@ My first experience with multiroom audio was AirPlay. Checkboxes, on and off. Ni
 
 This is what I'd love.
 
-<p>
-  <img src="docs/rooms-dark.png" width="32%" alt="Two pieces of music, each on its own card. The open card lists the rooms with checkboxes, volume buttons and padlocks.">
-  <img src="docs/groups-dark.png" width="32%" alt="Saved groups of rooms called Dinner, Everywhere and Work.">
-  <img src="docs/rooms-light.png" width="32%" alt="The same list of rooms in the light version.">
-</p>
-
-*The rooms, music and covers in these pictures are made up.*
+<a href="docs/zones-demo.mp4"><img src="docs/zones-demo.webp" width="428" alt="The page in use: ticking a second room, saving the two as a group, then moving another album from room to room, to AirPlay and to the saved group."></a>
 
 ---
 
