@@ -471,8 +471,31 @@ function cluster(part, i, rows) {
 function place(box, rows) { // keep existing rows in place, so taps and focus survive updates
   const keep = new Set(rows);
   for (const el of [...box.children]) if (!keep.has(el)) el.remove();
-  const now = [...box.children];
-  if (now.length !== rows.length || rows.some((el, i) => el !== now[i])) box.append(...rows);
+  rows.forEach((el, i) => { if (box.children[i] !== el) box.insertBefore(el, box.children[i] || null); });
+}
+
+// Cards fade in and out as music comes and goes, and the others slide to their new place.
+const FADE_MS = 250, still = matchMedia("(prefers-reduced-motion: reduce)");
+let settled = false; // the page already showed live cards, so a difference is real news
+function placeCards(rows) {
+  const box = $("streams"), old = [...box.children], gone = old.filter(el => !rows.includes(el)), come = rows.filter(el => !old.includes(el));
+  if (!settled || still.matches || document.hidden || !(gone.length + come.length)) return place(box, rows);
+  const spots = new Map([...old, $("mode")].map(el => [el, el.getBoundingClientRect()]));
+  place(box, rows);
+  for (const el of gone) { // fades where it was, underneath the cards that take its place
+    const r = spots.get(el);
+    el.inert = true;
+    el.style.cssText = `position: absolute; z-index: -1; margin: 0; box-sizing: border-box; pointer-events: none; left: ${r.left + scrollX}px; top: ${r.top + scrollY}px; width: ${r.width}px;`;
+    document.body.append(el);
+    el.animate({ opacity: [1, 0] }, { duration: FADE_MS, easing: "ease-out", fill: "forwards" }).finished.finally(() => el.remove());
+  }
+  for (const el of come) el.animate({ opacity: [0, 1] }, { duration: FADE_MS, easing: "ease-in" });
+  queueMicrotask(() => { // once the whole page is drawn, but before it is shown
+    for (const [el, r] of spots) {
+      const by = el.isConnected && !gone.includes(el) ? r.top - el.getBoundingClientRect().top : 0;
+      if (Math.abs(by) > 1) el.animate({ transform: [`translateY(${by}px)`, "none"] }, { duration: FADE_MS, easing: "ease-out" });
+    }
+  });
 }
 
 /** Show a message: floating for a few seconds, or in the form being filled in. */
@@ -498,7 +521,7 @@ function draw() {
   $("rooms").hidden = onGroups;
   $("saved").hidden = $("add").hidden = !onGroups || !live;
   $("current").hidden = !!edit || !live;
-  if (edit) return drawEdit();
+  if (edit) { settled = false; return drawEdit(); }
   const ready = online && state.connection === "connected";
   const s = ready ? stream() : null;
   // Stay with the music first shown, so new music elsewhere can't take its place.
@@ -522,7 +545,7 @@ function draw() {
   $("title").hidden = $("status").hidden = !!s;
   // Move the panel out first if its card is about to go.
   if (!list.some(x => $("panel").parentNode.dataset.key === x.key)) putPanel($("streams").parentNode);
-  place($("streams"), list.map(x => {
+  placeCards(list.map(x => {
     const c = card(x.key), open = x === s && !closed;
     c.el.dataset.color = colors.get(x.key);
     c.el.className = open ? "card open" : "card";
@@ -537,6 +560,7 @@ function draw() {
     if (x === s) putPanel(c.el);
     return c.el;
   }));
+  settled = ready;
   $("panel").hidden = !!s && closed;
 
   place($("rooms"), sections(ready ? state.rooms : []).map((part, i) => cluster(part, i, part.rooms.map(room => {
