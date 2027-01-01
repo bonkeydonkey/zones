@@ -37,7 +37,7 @@ It isn't made, endorsed or supported by Roon Labs. Please don't ask them for hel
 
 - **The page has no password.** Anyone on your home network can use it to control your music. Never open it to the internet, for example with port forwarding on your router.
 - You need a Roon system that already works, and a Raspberry Pi 3 or newer (or Zero 2 W) with the **64-bit** Raspberry Pi OS, on the same network as Roon.
-- It hasn't been tested on a real Raspberry Pi yet. It was built on a small PC running Debian, the system Raspberry Pi OS is based on.
+- **What has been tested:** installing, starting again after a restart, and uninstalling, all on a Raspberry Pi 5 with the Debian 13 version of Raspberry Pi OS. That test had no connection to Roon. The everyday use with Roon has been on a small PC, not a Pi. Other models haven't been tried.
 
 ## Install
 
